@@ -6,9 +6,10 @@
 		<Description>Blazor integration for PhotinoX (.NET wrapper for OS-native WebView windows). 
 Maintained fork of PhotinoX.Blazor and Photino.Blazor.</Description>
 		<RootNamespace>Photino.Blazor</RootNamespace>
-		<!-- PhotinoX grants InternalsVisibleTo only to an assembly named PhotinoX.Blazor (e.g. PhotinoWindow.Log). -->
+		<!-- Kept for compatibility with earlier versions. PhotinoX grants InternalsVisibleTo to this name, but no internals are used anymore. -->
 		<AssemblyName>PhotinoX.Blazor</AssemblyName>
 		<VersionPrefix>5.8.0</VersionPrefix>
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
 	</PropertyGroup>
 
 	<ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
