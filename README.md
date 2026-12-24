@@ -201,6 +201,10 @@ builder.Configuration["PhotinoX:MainWindow:Window:Title"] = "My Blazor App";
 builder.Logging.AddFilter("MyApp", LogLevel.Debug);
 ```
 
+The library logs through the same `ILogger` infrastructure, with the category `Photino.Blazor.PhotinoBlazorWindow`. This includes unhandled exceptions from components. After such an exception Blazor stops the page until it is reloaded, and shows the `#blazor-error-ui` element if the host page contains one.
+
+The defaults only add a console logger. A `WinExe` application has no console, so add another logging provider to see these messages. With `useDefaults: false`, no logging provider is registered unless you add one.
+
 With defaults enabled, configuration is loaded from:
 
 - `appsettings.json`

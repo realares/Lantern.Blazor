@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Components.WebView;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging;
 using Microsoft.JSInterop;
 using Photino.Blazor;
 
@@ -22,6 +23,7 @@ public sealed class PhotinoBlazorWindowTests
     private static PhotinoBlazorAppBuilder s_builder = null!;
     private static PhotinoBlazorApp s_app = null!;
     private static string s_webRoot = null!;
+    private static readonly CapturingLoggerProvider s_log = new();
 
     [ClassInitialize]
     public static void ClassInitialize(TestContext context)
@@ -34,6 +36,7 @@ public sealed class PhotinoBlazorWindowTests
         s_builder.UseFileProvider(_ => new PhysicalFileProvider(s_webRoot));
         _ = context;
         s_builder.Services.AddScoped<PageService>();
+        s_builder.Logging.AddProvider(s_log);
         s_builder.RootComponents.Add<TestComponent>("app");
         s_builder.RootComponents.RegisterForJavaScript<TestComponent>("test-component");
         s_builder.ConfigureBeforeDispose(app =>
@@ -162,12 +165,12 @@ public sealed class PhotinoBlazorWindowTests
         var failure = new IOException("component failure");
         var (window, pageService) = StartWithAttachedPage(_ => throwAfterYield ? ThrowAfterYieldAsync(failure) : throw failure);
 
-        // The application logs the exception of a failed window disposal, so it must be the component's own one.
         var exception = await Assert.ThrowsExactlyAsync<IOException>(
             () => window.DisposeAsyncCore().WaitAsync(s_timeout));
 
         Assert.AreSame(failure, exception);
         Assert.AreEqual(1, pageService.DisposeCount);
+        Assert.AreEqual(1, s_log.CountErrors(failure));
     }
 
     [TestMethod]
@@ -182,6 +185,62 @@ public sealed class PhotinoBlazorWindowTests
 
         Assert.AreSame(failure, exception);
         Assert.AreEqual(1, pageService.DisposeCount);
+        Assert.AreEqual(1, s_log.CountErrors(failure));
+        Assert.AreEqual(1, s_log.CountErrors(pageService.DisposeException));
+    }
+
+    [TestMethod]
+    public async Task DisposeAsyncCore_PageServiceThrows_LogsExceptionOnce()
+    {
+        var (window, pageService) = StartWithAttachedPage(_ => ValueTask.CompletedTask);
+        var failure = pageService.DisposeException = new InvalidOperationException("service failure");
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => window.DisposeAsyncCore().WaitAsync(s_timeout));
+
+        Assert.AreEqual(1, s_log.CountErrors(failure));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task UnhandledComponentException_IsLoggedOnce(bool asyncVoid)
+    {
+        var failure = new IOException("component failure", new InvalidOperationException("inner failure"));
+        var (window, _) = StartWithAttachedPage(
+            _ => ValueTask.CompletedTask,
+            onInitialized: () => asyncVoid ? ThrowAsyncVoid(failure) : ThrowAfterYieldAsync(failure).AsTask());
+
+        await s_log.WaitForErrorAsync(failure).WaitAsync(s_timeout);
+        await window.DisposeAsyncCore().WaitAsync(s_timeout);
+
+        Assert.AreEqual(1, s_log.CountErrors(failure));
+
+        static Task ThrowAsyncVoid(Exception exception)
+        {
+            Throw(exception);
+            return Task.CompletedTask;
+        }
+
+        static async void Throw(Exception exception)
+        {
+            await Task.Yield();
+            throw exception;
+        }
+    }
+
+    [TestMethod]
+    public async Task DispatcherInvokeAsync_ExceptionHandledByCaller_IsNotLogged()
+    {
+        var failure = new IOException("handled failure");
+        var (window, _) = StartWithAttachedPage(_ => ValueTask.CompletedTask);
+
+        var exception = await Assert.ThrowsExactlyAsync<IOException>(
+            () => window.WebViewManager.Dispatcher.InvokeAsync(() => throw failure).WaitAsync(s_timeout));
+
+        Assert.AreSame(failure, exception);
+        Assert.AreEqual(0, s_log.CountErrors(failure));
+        await window.DisposeAsyncCore().WaitAsync(s_timeout);
     }
 
     [TestMethod]
@@ -211,6 +270,7 @@ public sealed class PhotinoBlazorWindowTests
         await window.DisposeAsyncCore().WaitAsync(s_timeout);
 
         Assert.IsInstanceOfType<JSDisconnectedException>(interopException);
+        Assert.AreEqual(0, s_log.CountErrors(interopException));
         Assert.AreEqual(1, pageService.DisposeCount);
     }
 
@@ -273,12 +333,15 @@ public sealed class PhotinoBlazorWindowTests
 
     // Starts a window and attaches a page like blazor.webview.js does once the host page has loaded, so the
     // component is rendered with services from the page's scope. onDispose runs as the component's DisposeAsync.
-    private static (PhotinoBlazorWindow Window, PageService PageService) StartWithAttachedPage(Func<IJSRuntime, ValueTask> onDispose)
+    private static (PhotinoBlazorWindow Window, PageService PageService) StartWithAttachedPage(
+        Func<IJSRuntime, ValueTask> onDispose,
+        Func<Task>? onInitialized = null)
     {
         PageService? pageService = null;
         var window = s_app.CreateWindow<DisposeCallbackComponent>("app", new Dictionary<string, object?>
         {
             [nameof(DisposeCallbackComponent.OnDispose)] = onDispose,
+            [nameof(DisposeCallbackComponent.OnInitializing)] = onInitialized,
             [nameof(DisposeCallbackComponent.OnCreated)] = (Action<PageService>)(service => pageService = service)
         });
         window.Start();
@@ -435,9 +498,50 @@ public sealed class PhotinoBlazorWindowTests
 
         [Parameter] public Action<PageService> OnCreated { get; set; } = null!;
 
+        [Parameter] public Func<Task>? OnInitializing { get; set; }
+
         protected override void OnInitialized() => OnCreated(PageService);
 
+        protected override Task OnInitializedAsync() => OnInitializing?.Invoke() ?? Task.CompletedTask;
+
         public ValueTask DisposeAsync() => OnDispose(JSRuntime);
+    }
+
+    private sealed class CapturingLoggerProvider : ILoggerProvider, ILogger
+    {
+        private readonly List<Exception> _errors = [];
+
+        // Blazor wraps exceptions from asynchronous disposal in an AggregateException.
+        public int CountErrors(Exception? exception)
+        {
+            lock (_errors)
+                return _errors.Count(error => ReferenceEquals(error, exception) || ReferenceEquals(error.InnerException, exception));
+        }
+
+        public async Task WaitForErrorAsync(Exception exception)
+        {
+            while (CountErrors(exception) == 0)
+                await Task.Delay(10);
+        }
+
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            if (logLevel != LogLevel.Error || exception is null)
+                return;
+
+            lock (_errors)
+                _errors.Add(exception);
+        }
+
+        public ILogger CreateLogger(string categoryName) => this;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+
+        public void Dispose()
+        {
+        }
     }
 
     private sealed class CountingSynchronizationContext : SynchronizationContext

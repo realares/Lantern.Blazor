@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Components.WebView;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Microsoft.JSInterop;
 using Photino.NET;
@@ -14,11 +15,14 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
 {
     private readonly PhotinoWindow _window;
     private readonly PhotinoPageServiceProvider _pageServices;
+    private readonly PhotinoBlazorDispatcher _dispatcher;
+    private readonly ILogger _logger;
     private readonly Channel<string> _outgoingMessages;
     private readonly Task _outgoingMessagesTask;
     private readonly CancellationTokenSource _cts = new();
     private readonly CancellationToken _cancellationToken;
     private int _messagePumpsStopped;
+    private Exception? _lastUnhandledException;
 
     private static readonly TimeSpan s_rendererDisposeTimeout = TimeSpan.FromSeconds(5);
 
@@ -29,27 +33,33 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
     internal PhotinoWebViewManager(
         PhotinoWindow window,
         IServiceProvider provider,
-        Dispatcher dispatcher,
+        PhotinoBlazorDispatcher dispatcher,
         IFileProvider fileProvider,
         JSComponentConfigurationStore jsComponents,
-        IOptions<PhotinoBlazorOptions> options)
-        : this(window, new PhotinoPageServiceProvider(provider), dispatcher, fileProvider, jsComponents, options)
+        IOptions<PhotinoBlazorOptions> options,
+        ILogger logger)
+        : this(window, new PhotinoPageServiceProvider(provider), dispatcher, fileProvider, jsComponents, options, logger)
     {
     }
 
     private PhotinoWebViewManager(
         PhotinoWindow window,
         PhotinoPageServiceProvider pageServices,
-        Dispatcher dispatcher,
+        PhotinoBlazorDispatcher dispatcher,
         IFileProvider fileProvider,
         JSComponentConfigurationStore jsComponents,
-        IOptions<PhotinoBlazorOptions> options)
+        IOptions<PhotinoBlazorOptions> options,
+        ILogger logger)
         : base(pageServices, dispatcher, options.Value.AppBaseUri, fileProvider, jsComponents, options.Value.HostPage)
     {
         ArgumentNullException.ThrowIfNull(window);
+        ArgumentNullException.ThrowIfNull(logger);
 
         _window = window;
         _pageServices = pageServices;
+        _logger = logger;
+        _dispatcher = dispatcher;
+        _dispatcher.UnhandledExceptionHandler = LogUnhandledException;
         AppOriginUri = options.Value.AppBaseUri;
 
         _outgoingMessages = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
@@ -118,13 +128,18 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
 
     protected override void SendMessage(string message)
     {
+        // Blazor sends this message to show an unhandled exception in the page and rethrows the exception right
+        // afterwards. Only the rethrown exception carries the type and inner exceptions needed for the log.
+        var isUnhandledException = IsBlazorUnhandledExceptionNotification(message);
+        if (isUnhandledException)
+            _dispatcher.ExpectUnhandledException();
+
         if (!AreMessagePumpsStopped && !_window.IsClosed && _outgoingMessages.Writer.TryWrite(message))
             return;
 
-        // Blazor sends this message to show an unhandled exception in the page and rethrows the exception right
-        // afterwards. Throwing here would replace the original exception, for example one from a component's
-        // DisposeAsync, with a JSDisconnectedException that is ignored during shutdown.
-        if (IsBlazorUnhandledExceptionNotification(message))
+        // Throwing here would replace the original exception, for example one from a component's DisposeAsync,
+        // with a JSDisconnectedException that is ignored during shutdown.
+        if (isUnhandledException)
             return;
 
         ThrowWebViewMessagePumpStopped();
@@ -148,7 +163,7 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
         }
         catch (Exception ex)
         {
-            Log($"Error processing message from WebView: {ex}");
+            _logger.LogError(ex, "Error processing a message from the WebView.");
         }
     }
 
@@ -184,7 +199,7 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
                     }
                     catch (Exception ex)
                     {
-                        Log($"Error sending message to WebView: {ex}");
+                        _logger.LogError(ex, "Error sending a message to the WebView.");
                     }
                 }
             }
@@ -244,7 +259,7 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
         }
         catch (Exception ex)
         {
-            Log($"Error stopping message pump: {ex}");
+            _logger.LogError(ex, "Error stopping the message pump.");
         }
         finally
         {
@@ -268,12 +283,13 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
             return;
         }
 
-        Log($"Timed out while disposing Blazor renderer after {s_rendererDisposeTimeout}.");
+        _logger.LogWarning("Timed out while disposing the Blazor renderer after {Timeout}.", s_rendererDisposeTimeout);
 
         _ = disposeTask.ContinueWith(
             task =>
             {
-                Log($"Blazor renderer disposal failed after timeout: {task.Exception}");
+                if (task.Exception?.InnerException is { } ex && !IsLogged(ex) && !IsExpectedWebViewShutdownException(ex))
+                    _logger.LogError(ex, "Error disposing the Blazor renderer after the timeout.");
             },
             CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted,
@@ -296,16 +312,31 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
             }
             catch (Exception ex)
             {
-                Log($"Error disposing page services: {ex}");
+                _logger.LogError(ex, "Error disposing the services of the page.");
             }
 
             throw;
         }
     }
 
-    internal void Log(string message)
+    // Blazor itself only reports an unhandled exception to the page, which then stops responding, and rethrows it
+    // into a task that nobody observes.
+    private void LogUnhandledException(Exception exception)
     {
-        _window.Log(message);
+        if ((AreMessagePumpsStopped || _window.IsClosed) && IsExpectedWebViewShutdownException(exception))
+            return;
+
+        // Blazor reports an exception a second time when it also escapes the handler of the WebView message.
+        if (ReferenceEquals(Interlocked.Exchange(ref _lastUnhandledException, exception), exception))
+            return;
+
+        _logger.LogError(exception, "Unhandled exception in a Blazor component.");
+    }
+
+    // Whether the exception was already logged as an unhandled exception.
+    internal bool IsLogged(Exception exception)
+    {
+        return ReferenceEquals(Volatile.Read(ref _lastUnhandledException), exception);
     }
 
     private static bool IsBlazorUnhandledExceptionNotification(string message)

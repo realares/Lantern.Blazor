@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Photino.NET;
 using PhotinoX.App;
@@ -169,6 +170,7 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
 
         var resourceHandler = new PhotinoWindowResourceHandler();
         var options = Services.GetRequiredService<IOptions<PhotinoBlazorOptions>>();
+        var logger = Services.GetRequiredService<ILoggerFactory>().CreateLogger<PhotinoBlazorWindow>();
 
         var windowServices = new PhotinoWindowServiceProvider(Services, resourceHandler);
         PhotinoWebViewManager? webViewManager = null;
@@ -182,9 +184,10 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
                 dispatcher,
                 windowServices.GetRequiredService<IFileProvider>(),
                 rootComponents.JSComponents,
-                options);
+                options,
+                logger);
 
-            blazorWindow = new PhotinoBlazorWindow(window, webViewManager, rootComponents, windowServices, options.Value)
+            blazorWindow = new PhotinoBlazorWindow(window, webViewManager, rootComponents, windowServices, options.Value, logger)
             {
                 SynchronizationContext = synchronizationContext
             };
@@ -196,7 +199,7 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
         catch
         {
             // The window is not tracked yet, so release its service scope and message pump here.
-            CleanUpFailedWindow(window, blazorWindow, webViewManager, windowServices);
+            CleanUpFailedWindow(logger, blazorWindow, webViewManager, windowServices);
             throw;
         }
 
@@ -236,7 +239,7 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
     }
 
     private static void CleanUpFailedWindow(
-        PhotinoWindow window,
+        ILogger logger,
         PhotinoBlazorWindow? blazorWindow,
         PhotinoWebViewManager? webViewManager,
         PhotinoWindowServiceProvider windowServices)
@@ -260,7 +263,7 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
         }
         catch (Exception ex)
         {
-            window.Log($"Error cleaning up after failed Photino Blazor window creation: {ex}");
+            logger.LogError(ex, "Error cleaning up after the creation of a Blazor window failed.");
         }
     }
 
@@ -269,8 +272,8 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
         lock (_blazorWindows)
             _blazorWindows.Remove(window);
 
-        if (disposeTask.IsFaulted)
-            window.Window.Log($"Error disposing Photino Blazor window: {disposeTask.Exception}");
+        // The window has already logged a failure. Reading the exception marks it as observed.
+        _ = disposeTask.Exception;
     }
 
     /// <summary>
@@ -527,15 +530,13 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
         for (var i = 0; i < windows.Length; i++)
             disposeTasks[i] = windows[i].DisposeAsyncCore();
 
-        var allDisposed = Task.WhenAll(disposeTasks);
-
         try
         {
-            await allDisposed.ConfigureAwait(false);
+            await Task.WhenAll(disposeTasks).ConfigureAwait(false);
         }
         catch
         {
-            _mainBlazorWindow?.Window.Log($"Error disposing Photino Blazor windows: {allDisposed.Exception}");
+            // Each window logs its own failure, which must not prevent the application from being disposed.
         }
     }
 

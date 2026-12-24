@@ -1,6 +1,7 @@
 ﻿using System.Collections.Specialized;
 using System.Diagnostics;
 using Microsoft.AspNetCore.Components;
+using Microsoft.Extensions.Logging;
 using Photino.NET;
 
 namespace Photino.Blazor;
@@ -11,6 +12,7 @@ namespace Photino.Blazor;
 public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IPhotinoResourceRequestHandler
 {
     private readonly PhotinoWindowServiceProvider _services;
+    private readonly ILogger _logger;
     private readonly HashSet<string> _externalUriSchemes;
     // Selectors of root components attached to the WebView manager; accessed on the Blazor dispatcher only.
     private readonly HashSet<string> _attachedSelectors = new(StringComparer.Ordinal);
@@ -25,18 +27,21 @@ public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IP
         PhotinoWebViewManager webViewManager,
         RootComponentsCollection rootComponents,
         PhotinoWindowServiceProvider services,
-        PhotinoBlazorOptions options)
+        PhotinoBlazorOptions options,
+        ILogger logger)
     {
         ArgumentNullException.ThrowIfNull(window);
         ArgumentNullException.ThrowIfNull(webViewManager);
         ArgumentNullException.ThrowIfNull(rootComponents);
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(logger);
 
         Window = window;
         WebViewManager = webViewManager;
         RootComponents = rootComponents;
         _services = services;
+        _logger = logger;
         _externalUriSchemes = new HashSet<string>(options.ExternalUriSchemes, StringComparer.OrdinalIgnoreCase);
 
         Window.NavigationStarting += OnNavigationStarting;
@@ -106,7 +111,7 @@ public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IP
 
             default:
                 e.Cancel = true;
-                Window.Log($"Unsupported URL loading strategy: {args.UrlLoadingStrategy}.");
+                _logger.LogWarning("Unsupported URL loading strategy: {UrlLoadingStrategy}.", args.UrlLoadingStrategy);
                 break;
         }
     }
@@ -122,7 +127,7 @@ public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IP
         // Application URLs use a scheme that only this WebView can resolve, so the operating system cannot open them.
         if (e.Uri.IsAbsoluteUri && WebViewManager.AppOriginUri.IsBaseOf(e.Uri))
         {
-            Window.Log($"Ignored new window request for application URL: {e.Uri}.");
+            _logger.LogWarning("Ignored a new window request for the application URL {Url}.", e.Uri);
             return;
         }
 
@@ -140,7 +145,7 @@ public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IP
         // for custom schemes), so only explicitly allowed schemes may leave the WebView.
         if (!IsAllowedExternalUri(uri, _externalUriSchemes))
         {
-            Window.Log($"Refused to open URL externally because its scheme is not allowed: {uri}.");
+            _logger.LogWarning("Refused to open {Url} externally because its scheme is not allowed.", uri);
             return false;
         }
 
@@ -155,7 +160,7 @@ public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IP
         }
         catch (Exception ex)
         {
-            Window.Log($"Failed to open URL externally: {uri}. {ex}");
+            _logger.LogError(ex, "Failed to open {Url} externally.", uri);
             return false;
         }
     }
@@ -289,7 +294,16 @@ public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IP
         }
         catch (Exception ex)
         {
-            completion.SetException(ex);
+            try
+            {
+                // Logged before the task completes, because the application disposes its loggers afterwards.
+                if (!WebViewManager.IsLogged(ex))
+                    _logger.LogError(ex, "Error disposing a Blazor window.");
+            }
+            finally
+            {
+                completion.SetException(ex);
+            }
         }
     }
 
@@ -384,7 +398,8 @@ public sealed partial class PhotinoBlazorWindow : IPhotinoWebResourceHandler, IP
         }
         catch (Exception ex)
         {
-            Window.Log($"Error updating root components: {ex}");
+            if (!WebViewManager.IsLogged(ex))
+                _logger.LogError(ex, "Error updating root components.");
         }
     }
 }
