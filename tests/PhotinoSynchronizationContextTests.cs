@@ -1,5 +1,6 @@
 ﻿using Photino.Blazor;
 using Photino.NET;
+using PhotinoSynchronizationContext = Photino.Blazor.PhotinoSynchronizationContext;
 
 namespace Lantern.Blazor.Tests;
 

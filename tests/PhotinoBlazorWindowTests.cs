@@ -214,6 +214,33 @@ public sealed class PhotinoBlazorWindowTests
         Assert.AreEqual(1, pageService.DisposeCount);
     }
 
+    [TestMethod]
+    public async Task DisposeAsyncCore_WithRunContext_DoesNotPostToRunContext()
+    {
+        var (window, pageService) = StartWithAttachedPage(async _ => await Task.Yield());
+
+        // Stands in for the context PhotinoApplication.Run installs, which rejects posts once the message loop exited.
+        var runContext = new CountingSynchronizationContext();
+        var previous = SynchronizationContext.Current;
+        Task disposeTask;
+        SynchronizationContext.SetSynchronizationContext(runContext);
+
+        try
+        {
+            disposeTask = window.DisposeAsyncCore();
+            Assert.AreSame(runContext, SynchronizationContext.Current);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+
+        await disposeTask.WaitAsync(s_timeout);
+
+        Assert.AreEqual(0, runContext.PostCount);
+        Assert.AreEqual(1, pageService.DisposeCount);
+    }
+
     private static async ValueTask ThrowAfterYieldAsync(Exception exception)
     {
         await Task.Yield();
@@ -387,6 +414,19 @@ public sealed class PhotinoBlazorWindowTests
         protected override void OnInitialized() => OnCreated(PageService);
 
         public ValueTask DisposeAsync() => OnDispose(JSRuntime);
+    }
+
+    private sealed class CountingSynchronizationContext : SynchronizationContext
+    {
+        private int _postCount;
+
+        public int PostCount => Volatile.Read(ref _postCount);
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            Interlocked.Increment(ref _postCount);
+            base.Post(d, state);
+        }
     }
 
     private sealed class PageService : IDisposable

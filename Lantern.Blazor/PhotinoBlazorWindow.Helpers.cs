@@ -5,6 +5,26 @@ namespace Photino.Blazor;
 
 partial class PhotinoBlazorWindow
 {
+    // Starts an asynchronous operation without the current synchronization context, so none of its awaits capture
+    // it. The context is restored before this method returns.
+    private static ValueTask InvokeWithoutSynchronizationContext(Func<ValueTask> action)
+    {
+        var context = System.Threading.SynchronizationContext.Current;
+        if (context is null)
+            return action();
+
+        System.Threading.SynchronizationContext.SetSynchronizationContext(null);
+
+        try
+        {
+            return action();
+        }
+        finally
+        {
+            System.Threading.SynchronizationContext.SetSynchronizationContext(context);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ThrowIfDisposed()
     {
