@@ -38,4 +38,11 @@ partial class PhotinoBlazorApp
     {
         throw new InvalidOperationException("The Photino Blazor application is already running.");
     }
+
+    [DoesNotReturn]
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowApplicationCannotDisposeWhileRunning()
+    {
+        throw new InvalidOperationException("The Photino Blazor application cannot be disposed while it is running.");
+    }
 }

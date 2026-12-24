@@ -241,6 +241,30 @@ public sealed class PhotinoBlazorWindowTests
         Assert.AreEqual(1, pageService.DisposeCount);
     }
 
+    [TestMethod]
+    public async Task Dispose_WhileRunning_ThrowsAndKeepsApplicationUsable()
+    {
+        // Running the message loop needs a real window, so only the flag set by Run is simulated.
+        var isRunning = typeof(PhotinoBlazorApp).GetField(
+            "_isRunning",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.IsNotNull(isRunning);
+        isRunning.SetValue(s_app, 1);
+
+        try
+        {
+            Assert.ThrowsExactly<InvalidOperationException>(s_app.Dispose);
+            await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => s_app.DisposeAsync().AsTask());
+        }
+        finally
+        {
+            isRunning.SetValue(s_app, 0);
+        }
+
+        // Throws ObjectDisposedException if the rejected calls had started the disposal.
+        Assert.IsNotNull(s_app.CreateWindow<TestComponent>("app"));
+    }
+
     private static async ValueTask ThrowAfterYieldAsync(Exception exception)
     {
         await Task.Yield();

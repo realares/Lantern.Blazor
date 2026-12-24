@@ -378,8 +378,13 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
     /// <summary>
     /// Releases the resources used by the application, its Blazor windows, and application services.
     /// </summary>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when the application is running. Dispose it after <see cref="Run"/> has returned.
+    /// </exception>
     public void Dispose()
     {
+        ThrowIfRunning();
+
         if (Interlocked.CompareExchange(ref _state, States.Disposing, States.NotDisposed) != States.NotDisposed)
             return;
         try
@@ -396,8 +401,13 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
     /// Asynchronously releases the resources used by the application.
     /// </summary>
     /// <returns>A task that represents the asynchronous dispose operation.</returns>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when the application is running. Dispose it after <see cref="Run"/> has returned.
+    /// </exception>
     public async ValueTask DisposeAsync()
     {
+        ThrowIfRunning();
+
         if (Interlocked.CompareExchange(ref _state, States.Disposing, States.NotDisposed) != States.NotDisposed)
             return;
 
@@ -423,6 +433,14 @@ public sealed partial class PhotinoBlazorApp : IDisposable, IAsyncDisposable
         {
             Volatile.Write(ref _state, States.Disposed);
         }
+    }
+
+    // PhotinoApp refuses to be disposed while it is running. Checking this before the state changes keeps the
+    // application disposable after Run has returned.
+    private void ThrowIfRunning()
+    {
+        if (Volatile.Read(ref _isRunning) != 0)
+            ThrowApplicationCannotDisposeWhileRunning();
     }
 
     internal void SetBeforeDispose(Action<PhotinoBlazorApp>? callbacks)
