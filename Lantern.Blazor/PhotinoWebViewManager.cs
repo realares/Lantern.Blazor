@@ -13,6 +13,7 @@ namespace Photino.Blazor;
 internal sealed partial class PhotinoWebViewManager : WebViewManager
 {
     private readonly PhotinoWindow _window;
+    private readonly PhotinoPageServiceProvider _pageServices;
     private readonly Channel<string> _outgoingMessages;
     private readonly Task _outgoingMessagesTask;
     private readonly CancellationTokenSource _cts = new();
@@ -32,11 +33,23 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
         IFileProvider fileProvider,
         JSComponentConfigurationStore jsComponents,
         IOptions<PhotinoBlazorOptions> options)
-        : base(provider, dispatcher, options.Value.AppBaseUri, fileProvider, jsComponents, options.Value.HostPage)
+        : this(window, new PhotinoPageServiceProvider(provider), dispatcher, fileProvider, jsComponents, options)
+    {
+    }
+
+    private PhotinoWebViewManager(
+        PhotinoWindow window,
+        PhotinoPageServiceProvider pageServices,
+        Dispatcher dispatcher,
+        IFileProvider fileProvider,
+        JSComponentConfigurationStore jsComponents,
+        IOptions<PhotinoBlazorOptions> options)
+        : base(pageServices, dispatcher, options.Value.AppBaseUri, fileProvider, jsComponents, options.Value.HostPage)
     {
         ArgumentNullException.ThrowIfNull(window);
 
         _window = window;
+        _pageServices = pageServices;
         AppOriginUri = options.Value.AppBaseUri;
 
         _outgoingMessages = Channel.CreateUnbounded<string>(new UnboundedChannelOptions
@@ -105,17 +118,16 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
 
     protected override void SendMessage(string message)
     {
-        if (AreMessagePumpsStopped || _window.IsClosed)
-        {
-#if DEBUG
-            // Useful for testing renderer NotifyUnhandledException shutdown behavior.
-            // if (IsBlazorUnhandledExceptionNotification(message)) return;
-#endif
-            ThrowWebViewMessagePumpStopped();
-        }
+        if (!AreMessagePumpsStopped && !_window.IsClosed && _outgoingMessages.Writer.TryWrite(message))
+            return;
 
-        if (!_outgoingMessages.Writer.TryWrite(message))
-            ThrowWebViewMessagePumpStopped();
+        // Blazor sends this message to show an unhandled exception in the page and rethrows the exception right
+        // afterwards. Throwing here would replace the original exception, for example one from a component's
+        // DisposeAsync, with a JSDisconnectedException that is ignored during shutdown.
+        if (IsBlazorUnhandledExceptionNotification(message))
+            return;
+
+        ThrowWebViewMessagePumpStopped();
     }
 
     private void WebMessageReceived(object? sender, WebMessageReceivedEventArgs e)
@@ -244,7 +256,7 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
 
     private async Task DisposeBaseAsyncWithTimeout()
     {
-        var disposeTask = base.DisposeAsyncCore().AsTask();
+        var disposeTask = DisposePageAsync();
 
         using var timeoutCts = new CancellationTokenSource();
         var timeoutTask = Task.Delay(s_rendererDisposeTimeout, timeoutCts.Token);
@@ -268,18 +280,39 @@ internal sealed partial class PhotinoWebViewManager : WebViewManager
             TaskScheduler.Default);
     }
 
+    // Disposes the renderer with its components and then the services of the attached page.
+    private async Task DisposePageAsync()
+    {
+        try
+        {
+            await base.DisposeAsyncCore().ConfigureAwait(false);
+        }
+        catch
+        {
+            // An exception from a component leaves the base class before it disposes the page's service scope.
+            try
+            {
+                await _pageServices.DisposePageScopeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                Log($"Error disposing page services: {ex}");
+            }
+
+            throw;
+        }
+    }
+
     internal void Log(string message)
     {
         _window.Log(message);
     }
 
-#if DEBUG
     private static bool IsBlazorUnhandledExceptionNotification(string message)
     {
         //Microsoft.AspNetCore.Components.WebView.IpcCommon.Serialize(string messageType, object[] args)
         return message.StartsWith("__bwv:[\"NotifyUnhandledException\",", StringComparison.Ordinal);
     }
-#endif
 
     private bool IsExpectedWebViewShutdownException(Exception exception)
     {

@@ -1,7 +1,10 @@
 using System.Net;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
+using Microsoft.AspNetCore.Components.WebView;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.JSInterop;
 using Photino.Blazor;
 
 namespace Lantern.Blazor.Tests;
@@ -30,6 +33,7 @@ public sealed class PhotinoBlazorWindowTests
         s_builder = PhotinoBlazorApp.CreateBuilder(useDefaults: false);
         s_builder.UseFileProvider(_ => new PhysicalFileProvider(s_webRoot));
         _ = context;
+        s_builder.Services.AddScoped<PageService>();
         s_builder.RootComponents.Add<TestComponent>("app");
         s_builder.RootComponents.RegisterForJavaScript<TestComponent>("test-component");
         s_builder.ConfigureBeforeDispose(app =>
@@ -148,6 +152,101 @@ public sealed class PhotinoBlazorWindowTests
             () => sendMessage.Invoke(window.WebViewManager, ["__bwv:[]"]));
 
         Assert.IsInstanceOfType<Microsoft.JSInterop.JSDisconnectedException>(exception.InnerException);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DisposeAsyncCore_ComponentDisposeThrows_ReportsExceptionAndDisposesPageServices(bool throwAfterYield)
+    {
+        var failure = new IOException("component failure");
+        var (window, pageService) = StartWithAttachedPage(_ => throwAfterYield ? ThrowAfterYieldAsync(failure) : throw failure);
+
+        // The application logs the exception of a failed window disposal, so it must be the component's own one.
+        var exception = await Assert.ThrowsExactlyAsync<IOException>(
+            () => window.DisposeAsyncCore().WaitAsync(s_timeout));
+
+        Assert.AreSame(failure, exception);
+        Assert.AreEqual(1, pageService.DisposeCount);
+    }
+
+    [TestMethod]
+    public async Task DisposeAsyncCore_ComponentAndPageServiceThrow_ReportsComponentException()
+    {
+        var failure = new IOException("component failure");
+        var (window, pageService) = StartWithAttachedPage(_ => ThrowAfterYieldAsync(failure));
+        pageService.DisposeException = new InvalidOperationException("service failure");
+
+        var exception = await Assert.ThrowsExactlyAsync<IOException>(
+            () => window.DisposeAsyncCore().WaitAsync(s_timeout));
+
+        Assert.AreSame(failure, exception);
+        Assert.AreEqual(1, pageService.DisposeCount);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DisposeAsyncCore_ComponentCallsJavaScript_GetsJSDisconnectedException(bool componentCatchesException)
+    {
+        Exception? interopException = null;
+        var (window, pageService) = StartWithAttachedPage(async jsRuntime =>
+        {
+            await Task.Yield();
+
+            try
+            {
+                await jsRuntime.InvokeVoidAsync("test");
+            }
+            catch (Exception ex)
+            {
+                interopException = ex;
+
+                if (!componentCatchesException)
+                    throw;
+            }
+        });
+
+        // A closed WebView is expected during shutdown, so an uncaught JSDisconnectedException is not a failure.
+        await window.DisposeAsyncCore().WaitAsync(s_timeout);
+
+        Assert.IsInstanceOfType<JSDisconnectedException>(interopException);
+        Assert.AreEqual(1, pageService.DisposeCount);
+    }
+
+    private static async ValueTask ThrowAfterYieldAsync(Exception exception)
+    {
+        await Task.Yield();
+        throw exception;
+    }
+
+    // Starts a window and attaches a page like blazor.webview.js does once the host page has loaded, so the
+    // component is rendered with services from the page's scope. onDispose runs as the component's DisposeAsync.
+    private static (PhotinoBlazorWindow Window, PageService PageService) StartWithAttachedPage(Func<IJSRuntime, ValueTask> onDispose)
+    {
+        PageService? pageService = null;
+        var window = s_app.CreateWindow<DisposeCallbackComponent>("app", new Dictionary<string, object?>
+        {
+            [nameof(DisposeCallbackComponent.OnDispose)] = onDispose,
+            [nameof(DisposeCallbackComponent.OnCreated)] = (Action<PageService>)(service => pageService = service)
+        });
+        window.Start();
+
+        // MessageReceived is the protected transport hook for messages from the page.
+        var messageReceived = typeof(WebViewManager).GetMethod(
+            "MessageReceived",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+            [typeof(Uri), typeof(string)]);
+        Assert.IsNotNull(messageReceived);
+
+        messageReceived.Invoke(window.WebViewManager,
+        [
+            new Uri("app://localhost/"),
+            "__bwv:[\"AttachPage\",\"app://localhost/\",\"app://localhost/\"]"
+        ]);
+
+        Assert.IsNotNull(pageService, "The page was not attached.");
+        return (window, pageService);
     }
 
     [TestMethod]
@@ -274,4 +373,34 @@ public sealed class PhotinoBlazorWindowTests
     }
 
     private sealed class TestComponent : ComponentBase;
+
+    private sealed class DisposeCallbackComponent : ComponentBase, IAsyncDisposable
+    {
+        [Inject] public PageService PageService { get; set; } = null!;
+
+        [Inject] public IJSRuntime JSRuntime { get; set; } = null!;
+
+        [Parameter] public Func<IJSRuntime, ValueTask> OnDispose { get; set; } = null!;
+
+        [Parameter] public Action<PageService> OnCreated { get; set; } = null!;
+
+        protected override void OnInitialized() => OnCreated(PageService);
+
+        public ValueTask DisposeAsync() => OnDispose(JSRuntime);
+    }
+
+    private sealed class PageService : IDisposable
+    {
+        public int DisposeCount { get; private set; }
+
+        public Exception? DisposeException { get; set; }
+
+        public void Dispose()
+        {
+            DisposeCount++;
+
+            if (DisposeException is not null)
+                throw DisposeException;
+        }
+    }
 }
